@@ -1,0 +1,35 @@
+package com.tcs.tmusic.bridge;
+
+import net.minecraft.client.Minecraft;
+import com.tcs.tmusic.ConcertoClient;
+import com.tcs.tmusic.core.config.ClientConfig;
+import com.tcs.tmusic.core.event.ConcertoEvents;
+import com.tcs.tmusic.core.player.MusicPlayer;
+import com.tcs.tmusic.screen.modern.ui.CurrentCover;
+
+public class ConcertoEventListeners {
+
+    public static void registerClientListeners() {
+
+        ConcertoEvents.ON_PLAYER_START.subscribe(() -> {
+            Minecraft client = Minecraft.getInstance();
+            client.getMusicManager().stopPlaying();
+            ConcertoClient.syncPlayerVolume();
+        });
+
+        ConcertoEvents.ON_MUSIC_INFO_RESET.subscribe(() -> {
+            CurrentCover.IMAGE.close();
+            CurrentCover.IMAGE.setUrl(null);
+        });
+
+        ConcertoEvents.ON_MUSIC_INFO_UPDATE.subscribe(() -> {
+            if (!MusicPlayer.INSTANCE.currentMeta.headPictureUrl().isEmpty()) {
+                CurrentCover.IMAGE.setUrl(MusicPlayer.INSTANCE.currentMeta.headPictureUrl());
+                // This event fires on the Concerto-Loader thread before the
+                // engine gets the session; a synchronous download here (with
+                // retries) would delay the start of audio by seconds
+                CurrentCover.IMAGE.loadAsync(true, ClientConfig.INSTANCE.options.coverImgInCircle);
+            }
+        });
+    }
+}

@@ -1,0 +1,51 @@
+plugins {
+    id "com.gradleup.shadow" version "9.4.1"
+    id "net.fabricmc.fabric-loom" version "1.19.7" apply false
+}
+
+allprojects {
+    apply plugin: "java"
+    apply plugin: "maven-publish"
+    apply plugin: "com.gradleup.shadow"
+
+    base.archivesName = rootProject.archives_base_name
+    version = rootProject.mod_version
+    group = rootProject.maven_group
+
+    repositories {
+        mavenCentral()
+        maven { url "https://jitpack.io" }
+        maven { url "https://maven.fabricmc.net/" }
+    }
+
+    tasks.withType(JavaCompile).configureEach {
+        options.encoding = "UTF-8"
+        options.release = 25
+    }
+
+    java {
+        toolchain.languageVersion = JavaLanguageVersion.of(25)
+        withSourcesJar()
+    }
+}
+
+def jarVersion = rootProject.mod_version
+
+tasks.register("buildAll", Copy) {
+    def fabric263 = project(":fabric-26.3")
+    def fabric264 = project(":fabric-26.4")
+    dependsOn(fabric263.tasks.named("shadowJar"))
+    dependsOn(fabric264.tasks.named("shadowJar"))
+    into layout.buildDirectory.dir("libs")
+
+    from(fabric263.tasks.named("shadowJar")) {
+        rename { "Tmusic-mc${rootProject.property("fabric-26.3.minecraftVersion")}-fabric-${jarVersion}.jar" }
+    }
+    from(fabric264.tasks.named("shadowJar")) {
+        rename { "Tmusic-mc${rootProject.property("fabric-26.4.minecraftVersion")}-fabric-${jarVersion}.jar" }
+    }
+}
+
+build {
+    dependsOn("buildAll")
+}

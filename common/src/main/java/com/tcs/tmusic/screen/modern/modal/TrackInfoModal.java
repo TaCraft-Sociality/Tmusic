@@ -1,0 +1,226 @@
+package com.tcs.tmusic.screen.modern.modal;
+
+import net.minecraft.client.Minecraft;
+import net.minecraft.network.chat.Component;
+import com.mojang.blaze3d.platform.InputConstants;
+import com.tcs.tmusic.core.api.Likeable;
+import com.tcs.tmusic.core.music.Music;
+import com.tcs.tmusic.core.music.MusicTimestamp;
+import com.tcs.tmusic.core.music.lyrics.Lyrics;
+import com.tcs.tmusic.core.music.meta.music.MusicMetaData;
+import com.tcs.tmusic.core.player.MusicPlayerHandler;
+import com.tcs.tmusic.core.room.MusicRoom;
+import com.tcs.tmusic.core.util.ConcertoRunner;
+import com.tcs.tmusic.core.util.Pair;
+import com.tcs.tmusic.network.ClientMusicNetworkHandler;
+import com.tcs.tmusic.network.room.ServerMusicAgentManager;
+import com.tcs.tmusic.screen.modern.compat.UiGraphics;
+import com.tcs.tmusic.screen.modern.ui.*;
+import com.tcs.tmusic.screen.modern.ui.RemoteImage;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Minimal, Minecraft-natural inline modal displaying track cover, metadata,
+ * scrollable lyrics, and quick actions.
+ */
+public class TrackInfoModal implements WorkspacePane {
+
+    private final WorkspaceHost host;
+    private final Music music;
+    private final RemoteImage cover;
+    private final List<String> lyricLines = new ArrayList<>();
+    private final List<Pair<UiRect, Runnable>> clicks = new ArrayList<>();
+
+    private volatile boolean loadingLyrics = true;
+    private final UiScrollbar scrollbar = new UiScrollbar();
+    private UiRect modalRect = new UiRect(0, 0, 0, 0);
+    private UiRect lyricsViewport = new UiRect(0, 0, 0, 0);
+
+    public TrackInfoModal(WorkspaceHost host, Music music) {
+        this.host = host;
+        this.music = music;
+        this.cover = new RemoteImage(RemoteImage.MAX_TEXTURE_SIZE, RemoteImage.MAX_TEXTURE_SIZE);
+        ConcertoRunner.run(() -> {
+            if (!music.isMetaLoaded()) music.load();
+            MusicMetaData meta = music.getMeta();
+            if (meta != null && meta.headPictureUrl() != null && !meta.headPictureUrl().isEmpty()) {
+                this.cover.setUrl(meta.headPictureUrl());
+                this.cover.load(true, false);
+            }
+            try {
+                Pair<Lyrics, Lyrics> pair = music.getLyrics();
+                List<String> lines = new ArrayList<>();
+                if (pair != null && pair.getFirst() != null && !pair.getFirst().isEmpty()) {
+                    for (Pair<MusicTimestamp, String> entry : pair.getFirst().getLyricBody()) {
+                        lines.add(entry.getSecond());
+                    }
+                }
+                Minecraft.getInstance().execute(() -> {
+                    this.lyricLines.clear();
+                    this.lyricLines.addAll(lines);
+                    this.loadingLyrics = false;
+                });
+            } catch (Exception e) {
+                this.loadingLyrics = false;
+            }
+        });
+    }
+
+    @Override
+    public void onDeactivate(WorkspaceHost host) {
+        this.cover.close();
+    }
+
+    @Override
+    public void render(UiGraphics ui, UiRect screenBounds, int mouseX, int mouseY, float delta) {
+        this.clicks.clear();
+        ui.fill(screenBounds, UiTheme.MODAL_DIM);
+
+        int mw = Math.min(440, screenBounds.w() - 32);
+        int mh = Math.min(256, screenBounds.h() - 32);
+        this.modalRect = new UiRect(screenBounds.centerX() - mw / 2, screenBounds.centerY() - mh / 2, mw, mh);
+        ui.fillSurface(this.modalRect, UiTheme.SURFACE_MODAL, UiTheme.BORDER_HOVER);
+
+        UiRect inner = this.modalRect.inset(UiTheme.SPACE_MD);
+        UiRect[] topSplit = inner.splitTop(22, UiTheme.SPACE_SM);
+        UiRect header = topSplit[0];
+        UiRect[] bodyFooter = topSplit[1].splitBottom(24, UiTheme.SPACE_SM);
+        UiRect body = bodyFooter[0];
+        UiRect footer = bodyFooter[1];
+
+        MusicMetaData meta = this.music.getMeta();
+        String title = meta != null ? meta.title() : "...";
+        ui.drawEllipsizedText(title, header.x(), ui.textCenterY(header), header.w() - 26, UiTheme.TEXT_PRIMARY, true);
+
+        UiRect closeBtn = new UiRect(header.right() - 20, header.centerY() - 10, 20, 20);
+        boolean closeHov = closeBtn.contains(mouseX, mouseY);
+        if (closeHov) ui.fill(closeBtn, UiTheme.SURFACE_HOVER);
+        UiIcons.drawClose(ui, closeBtn.centerX(), closeBtn.centerY(), closeHov ? UiTheme.TEXT_PRIMARY : UiTheme.TEXT_MUTED);
+        this.clicks.add(Pair.of(closeBtn, this.host::closeModal));
+        ui.fill(header.x(), header.bottom() - 1, header.right(), header.bottom(), UiTheme.HAIRLINE);
+
+        int leftW = Math.min(130, Math.max(96, body.w() * 34 / 100));
+        UiRect[] cols = body.splitLeft(leftW, 13);
+        UiRect left = cols[0];
+        UiRect right = cols[1];
+        ui.fill(left.right() + 6, body.y(), left.right() + 7, body.bottom(), UiTheme.HAIRLINE);
+
+        int coverSz = Math.min(left.w() - 4, Math.min(92, left.h() - 52));
+        if (coverSz >= 32) {
+            ui.renderCover(this.cover, new UiRect(left.centerX() - coverSz / 2, left.y(), coverSz, coverSz),
+                    meta != null && meta.headPictureUrl() != null && !meta.headPictureUrl().isEmpty());
+        }
+        int my = left.y() + coverSz + 8;
+        if (meta != null) {
+            ui.drawEllipsizedText(meta.author(), left.x(), my, left.w(), UiTheme.TEXT_PRIMARY, false);
+            my += 12;
+            ui.drawEllipsizedText(meta.getSource(), left.x(), my, left.w(), UiTheme.TEXT_SECONDARY, false);
+            my += 12;
+            if (meta.getDuration() != null) {
+                ui.drawText(meta.getDuration().toShortString(), left.x(), my, UiTheme.TEXT_MUTED, false);
+            }
+        }
+
+        this.lyricsViewport = right;
+        int lineH = 14;
+        int contentH = this.lyricLines.size() * lineH;
+        this.scrollbar.updateBounds(this.lyricsViewport, contentH);
+        int scrollPx = this.scrollbar.scrollInt();
+
+        ui.enableScissor(this.lyricsViewport);
+        if (this.loadingLyrics) {
+            ui.drawCenteredEllipsizedText(Component.translatable("tmusic.loading").getString(),
+                    this.lyricsViewport, UiTheme.TEXT_SECONDARY, false);
+        } else if (this.lyricLines.isEmpty()) {
+            ui.drawCenteredEllipsizedText(Component.translatable("tmusic.player.no_lyrics").getString(),
+                    this.lyricsViewport, UiTheme.TEXT_MUTED, false);
+        } else {
+            for (int i = 0; i < this.lyricLines.size(); i++) {
+                int ly = this.lyricsViewport.y() + i * lineH - scrollPx;
+                if (ly + lineH < this.lyricsViewport.y() || ly > this.lyricsViewport.bottom()) continue;
+                ui.drawEllipsizedText(this.lyricLines.get(i), this.lyricsViewport.x(), ly,
+                        this.lyricsViewport.w() - 10, UiTheme.TEXT_SECONDARY, false);
+            }
+        }
+        ui.disableScissor();
+        this.scrollbar.render(ui, mouseX, mouseY);
+
+        ui.fill(footer.x(), footer.y() - 3, footer.right(), footer.y() - 2, UiTheme.HAIRLINE);
+        int fx = footer.x();
+        int fy = footer.bottom() - UiTheme.CONTROL_HEIGHT;
+
+        String playLbl = Component.translatable("tmusic.screen.play").getString();
+        int playW = Math.max(48, ui.fontWidth(playLbl) + 14);
+        UiRect playBtn = new UiRect(fx, fy, playW, UiTheme.CONTROL_HEIGHT);
+        ui.drawButton(playBtn, playLbl, playBtn.contains(mouseX, mouseY), true, true);
+        this.clicks.add(Pair.of(playBtn, () -> {
+            if (MusicRoom.clientGetState() == MusicRoom.ClientState.MUSIC_AGENT) {
+                ServerMusicAgentManager.clientAddMusic(this.music);
+            } else {
+                MusicPlayerHandler.INSTANCE.addMusicHereAsync(this.music, true, () -> {
+                    if (MusicPlayerHandler.INSTANCE.isPaused()) {
+                        MusicPlayerHandler.INSTANCE.tryForcePause(false);
+                    }
+                });
+            }
+            this.host.showToast(Component.translatable("tmusic.modern.toast.playing", title).getString());
+            this.host.closeModal();
+        }));
+
+        String link = this.music.getLink();
+        if (link != null && !link.isEmpty()) {
+            String copyLbl = Component.translatable("tmusic.screen.copy_link").getString();
+            int cw = Math.max(58, ui.fontWidth(copyLbl) + 14);
+            UiRect copyBtn = new UiRect(footer.right() - cw, fy, cw, UiTheme.CONTROL_HEIGHT);
+            ui.drawButton(copyBtn, copyLbl, copyBtn.contains(mouseX, mouseY), false, true);
+            this.clicks.add(Pair.of(copyBtn, () -> {
+                Minecraft.getInstance().keyboardHandler.setClipboard(link);
+                this.host.showToast(Component.translatable("tmusic.modern.toast.copied").getString());
+            }));
+        }
+    }
+
+    @Override
+    public boolean mouseClicked(double mouseX, double mouseY, int button) {
+        if (button != InputConstants.MOUSE_BUTTON_LEFT) return true;
+        if (this.scrollbar.mouseClicked(mouseX, mouseY, button)) return true;
+        if (!this.modalRect.contains(mouseX, mouseY)) {
+            this.host.closeModal();
+            return true;
+        }
+        for (int i = this.clicks.size() - 1; i >= 0; i--) {
+            if (this.clicks.get(i).getFirst().contains(mouseX, mouseY)) {
+                this.clicks.get(i).getSecond().run();
+                return true;
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public boolean mouseDragged(double mouseX, double mouseY, int button, double dx, double dy) {
+        return this.scrollbar.mouseDragged(mouseX, mouseY, button);
+    }
+
+    @Override
+    public boolean mouseReleased(double mouseX, double mouseY, int button) {
+        return this.scrollbar.mouseReleased(button);
+    }
+
+    @Override
+    public boolean mouseScrolled(double mouseX, double mouseY, double verticalDelta) {
+        this.scrollbar.mouseScrolled(mouseX, mouseY, verticalDelta);
+        return true;
+    }
+
+    @Override
+    public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        if (keyCode == InputConstants.KEY_ESCAPE) {
+            this.host.closeModal();
+            return true;
+        }
+        return false;
+    }
+}

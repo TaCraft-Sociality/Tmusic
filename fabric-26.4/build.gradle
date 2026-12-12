@@ -1,0 +1,85 @@
+plugins {
+    id "net.fabricmc.fabric-loom"
+}
+
+repositories {
+    maven { url "https://maven.fabricmc.net/" }
+    mavenCentral()
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:${rootProject.property('fabric-26.4.minecraftVersion')}"
+}
+configurations {
+    common
+    shadowCommon
+    compileClasspath.extendsFrom common
+    runtimeClasspath.extendsFrom common
+    developmentFabric.extendsFrom common
+}
+
+dependencies {
+    implementation "net.fabricmc:fabric-loader:${rootProject.property('fabric-26.4.loaderVersion')}"
+    api "net.fabricmc.fabric-api:fabric-api:${rootProject.property('fabric-26.4.apiVersion')}"
+
+    common(project(path: ":common-26.4", configuration: "shadow")) { transitive false }
+    shadowCommon(project(path: ":common-26.4", configuration: "shadow")) { transitive false }
+    common(project(path: ":core", configuration: "shadow")) { transitive false }
+    shadowCommon(project(path: ":core", configuration: "shadow"))
+}
+
+processResources {
+    dependsOn(":core:shadowJar")
+
+    from(zipTree(project(":core").tasks.named("shadowJar").flatMap { it.archiveFile })) {
+        include "assets/**"
+        include "META-INF/**"
+    }
+
+    inputs.property "version", project.version
+    inputs.property "loaderVersion", rootProject.property('fabric-26.4.loaderVersion')
+    inputs.property "mcVersion", rootProject.property('fabric-26.4.minecraftVersion')
+
+    filesMatching("fabric.mod.json") {
+        expand(
+                version: project.version,
+                loaderVersion: rootProject.property('fabric-26.4.loaderVersion'),
+                mcVersion: rootProject.property('fabric-26.4.minecraftVersion')
+        )
+    }
+}
+
+shadowJar {
+    configurations = [project.configurations.shadowCommon]
+    archiveClassifier = "dev-shadow"
+}
+
+sourcesJar {
+    def commonSources = project(":common-26.4").tasks.named("sourcesJar")
+    def coreSources = project(":core").tasks.named("sourcesJar")
+
+    dependsOn commonSources
+    dependsOn coreSources
+
+    from commonSources.flatMap { it.archiveFile }.map { zipTree(it) }
+    from coreSources.flatMap { it.archiveFile }.map { zipTree(it) }
+}
+
+components.java {
+    withVariantsFromConfiguration(project.configurations.shadowRuntimeElements) {
+        skip()
+    }
+}
+
+publishing {
+    publications {
+        mavenFabric(MavenPublication) {
+            artifactId = rootProject.archives_base_name + "-" + project.name
+            from components.java
+        }
+    }
+}
+
+
+
+

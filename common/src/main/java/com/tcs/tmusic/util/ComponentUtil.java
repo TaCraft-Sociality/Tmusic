@@ -1,0 +1,33 @@
+package com.tcs.tmusic.util;
+
+import net.minecraft.ChatFormatting;
+import net.minecraft.client.gui.Font;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.network.chat.ClickEvent;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.HoverEvent;
+import net.minecraft.network.chat.Style;
+import com.tcs.tmusic.core.config.ClientConfig;
+import com.tcs.tmusic.core.enums.TextAlignment;
+
+public class ComponentUtil {
+
+    public static int getTextRenderX(Component text, TextAlignment align, Font renderer, int x) {
+        int realX = x, textWidth = renderer.width(text);
+        if (align == TextAlignment.CENTER) {
+            realX -= textWidth / 2;
+        } else if (align == TextAlignment.RIGHT) {
+            realX -= textWidth;
+        }
+        return realX;
+    }
+
+    public static void renderText(Component text, TextAlignment align, int x, int y, GuiGraphicsExtractor matrices, Font renderer, int color) {
+        matrices.text(renderer, text, getTextRenderX(text, align, renderer, x), y, color, ClientConfig.INSTANCE.options.textShadow);
+    }
+
+    public static Style getRunCommandStyle(String command) {
+        return Style.EMPTY.withClickEvent(new ClickEvent.RunCommand(command))
+                .withHoverEvent(new HoverEvent.ShowText(Component.literal(command).withStyle(ChatFormatting.AQUA)));
+    }
+}

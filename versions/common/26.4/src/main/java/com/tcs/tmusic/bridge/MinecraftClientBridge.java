@@ -1,0 +1,35 @@
+package com.tcs.tmusic.bridge;
+
+import com.mojang.brigadier.CommandDispatcher;
+import net.minecraft.client.KeyMapping;
+import net.minecraft.client.Minecraft;
+import net.minecraft.commands.CommandBuildContext;
+import net.minecraft.commands.suggestions.SuggestionContext;
+import net.minecraft.network.RegistryFriendlyByteBuf;
+import net.minecraft.network.codec.StreamCodec;
+import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.packs.resources.ResourceManager;
+import org.jetbrains.annotations.NotNull;
+import com.tcs.tmusic.network.ConcertoPayload;
+
+import java.util.function.Consumer;
+
+public interface MinecraftClientBridge {
+
+    interface ClientCommandRegister {
+        <S extends SuggestionContext> void register(CommandDispatcher<S> dispatcher, CommandBuildContext access);
+    }
+
+    void registerClientCommand(ClientCommandRegister register);
+
+    void registerResourceReloadListener(Identifier id, Consumer<ResourceManager> listener);
+
+    KeyMapping registerKeyMapping(KeyMapping keyMapping);
+
+    void registerEndOfTickListener(Consumer<Minecraft> listener);
+
+    void registerClientPayloadReceiver(CustomPacketPayload.Type<@NotNull ConcertoPayload> type, StreamCodec<RegistryFriendlyByteBuf, ConcertoPayload> codec, Consumer<ConcertoPayload> handler);
+
+    void sendPayload(ConcertoPayload payload);
+}

@@ -1,0 +1,15 @@
+name: Tmusic
+version: '${version}'
+main: com.tcs.tmusic.paper.ConcertoPaperPlugin
+description: Tmusic
+author: [ tcs ]
+website: https://github.com/TaCraft-Sociality/Tmusic
+api-version: '${apiVersion}'
+
+channels:
+  - tmusic:main
+
+permissions:
+  tmusic.room.create:
+    description: Allow player to create music rooms
+    default: op

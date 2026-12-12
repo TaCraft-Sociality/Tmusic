@@ -1,0 +1,532 @@
+name: Publish Builds
+
+on:
+  release:
+    types: [published, edited]
+
+permissions:
+  contents: write
+
+jobs:
+  generate-branches:
+    name: Generate Branch Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      branches: ${{ steps.set-branches.outputs.branches }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Get branch matrix from remote
+        id: set-branches
+        run: |
+          readarray -t arr <<< "$(git ls-remote --heads origin 'mc*' | awk '{print $2}' | sed 's|refs/heads/||')"
+          json="["
+          first=true
+          for b in "${arr[@]}"; do
+            if [ -n "$b" ]; then
+              if [ "$first" = true ]; then
+                first=false
+              else
+                json="${json},"
+              fi
+              # 转义双引号-理论上分支名不会包含特殊字符
+              json="${json}\"${b}\""
+            fi
+          done
+          json="${json},\"dev\"]"
+          echo "branches=$json" >> $GITHUB_OUTPUT
+
+  build-and-publish:
+    name: Build and Publish
+    needs: generate-branches
+    runs-on: ubuntu-latest
+    environment: Modrinth Publish
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: ${{ fromJson(needs.generate-branches.outputs.branches) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.branch }}
+          fetch-depth: 0
+
+      - name: Checkout shared CI scripts
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          path: .ci
+
+      - name: Determine JDK version
+        run: |
+          BRANCH="${{ matrix.branch }}"
+          VER="${BRANCH#mc}"
+          if [[ ! "$VER" =~ ^[0-9] ]]; then
+            # 针对 dev 等非数字开头的分支默认使用 JDK 21
+            echo "JAVA_VER=21" >> $GITHUB_ENV
+          else
+            # 使用 sort -V 比较版本号：如果 VER >= 26.1.2，则 sort 的首行是 26.1.2
+            if [ "$(printf '%s\n' "26.1.2" "$VER" | sort -V | head -n1)" = "26.1.2" ]; then
+              echo "JAVA_VER=25" >> $GITHUB_ENV
+            else
+              echo "JAVA_VER=21" >> $GITHUB_ENV
+            fi
+          fi
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VER }}
+          distribution: 'temurin'
+          cache: gradle
+
+      - name: Build and Split Artifacts
+        id: build-run
+        env:
+          CURSEFORGE_API_TOKEN: ${{ secrets.CURSEFORGE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "Processing branch: ${{ matrix.branch }}"
+          echo "Detected Gradle project"
+          chmod +x ./gradlew || true
+          ./gradlew clean buildAll
+          
+          # 获取所有有效的 jar 包（排除 dev 和 sources）
+          mapfile -t ARTIFACT_ARRAY < <(ls build/libs/*.jar 2>/dev/null | grep -vE -- '-dev\.jar|-sources\.jar' || true)
+          
+          if [ ${#ARTIFACT_ARRAY[@]} -eq 0 ]; then
+          echo "No artifact found (non -dev jar). Skipping branch."
+          exit 0
+          fi
+          
+          echo "Built artifacts:"
+          printf '%s\n' "${ARTIFACT_ARRAY[@]}"
+          
+          # 提取共用的短版本号 (如 1.0.0)
+          FIRST_FILE="${ARTIFACT_ARRAY[0]}"
+          FIRST_FNAME=$(basename "$FIRST_FILE")
+          SHORTER_VERSION=$(echo "$FIRST_FNAME" | sed -E 's/^[Cc]oncerto-(mc[0-9\.]+-)?[a-zA-Z]+-//; s/\.jar//')
+          echo "shorter_version=${SHORTER_VERSION}" >> $GITHUB_OUTPUT
+          
+          # 这个构建可能同时产出 26.3/26.4 两个 Fabric jar，用 JSON 数组收集全部。
+          FABRIC_FILES_JSON='[]'
+
+          # 遍历所有文件，根据名字分类到不同的变量中
+          for FILE in "${ARTIFACT_ARRAY[@]}"; do
+          FNAME=$(basename "$FILE")
+          VERSION_NAME="${FNAME%.jar}" # 用作展示的 Release 标题
+
+          # Velocity 插件跨 MC 版本通用，仅从 dev 分支发布一次，不走 MC 版本映射
+          if echo "$FNAME" | grep -iq "velocity"; then
+           if [ "${{ matrix.branch }}" = "dev" ]; then
+            echo "velocity_file=$FILE" >> $GITHUB_OUTPUT
+            echo "velocity_gv=[\"1.20.1\",\"1.20.4\",\"1.20.5\",\"1.20.6\",\"1.21.1\",\"1.21.2\",\"1.21.3\",\"1.21.4\",\"1.21.5\",\"1.21.6\",\"1.21.7\",\"1.21.8\",\"1.21.9\",\"1.21.10\",\"1.21.11\",\"26.1.x\",\"26.2.x\",\"26.3.x\"]" >> $GITHUB_OUTPUT
+            echo "velocity_name=velocity-${SHORTER_VERSION}" >> $GITHUB_OUTPUT
+            echo "velocity_display=Concerto ${SHORTER_VERSION} for Velocity" >> $GITHUB_OUTPUT
+           fi
+           continue
+          fi
+          
+          # 提取该文件支持的 MC 版本
+          if echo "$FNAME" | grep -oP 'mc\K[0-9]+\.[0-9]+(\.[0-9]+)?' >/dev/null 2>&1; then
+           MC_VER=$(echo "$FNAME" | grep -oP 'mc\K[0-9]+\.[0-9]+(\.[0-9]+)?')
+          else
+           MC_VER=$(echo "$FNAME" | sed -nE 's/.*mc([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/p')
+          fi
+          
+          # 映射对应版本 JSON
+          case "$MC_VER" in
+           1.16.5) GV_ARRAY='["1.16.x"]' ;;
+           1.17.1) GV_ARRAY='["1.17.x"]' ;;
+           1.18.2) GV_ARRAY='["1.18.x"]' ;;
+           1.19.4) GV_ARRAY='["1.19.x"]' ;;
+           # 多模块的 mc1.20.1 构建的 PlayerList mixin 依赖 1.20.1 的
+           # placeNewPlayer 签名（1.20.2 加入了 CommonListenerCookie），不能再声明 1.20.2/1.20.3
+           1.20.1) GV_ARRAY='["1.20.1"]' ;;
+           1.20.4) GV_ARRAY='["1.20.4","1.20.5"]' ;;
+           1.20.6) GV_ARRAY='["1.20.6"]' ;;
+           1.21.1) GV_ARRAY='["1.21.1","1.21.2","1.21.3"]' ;;
+           1.21.4) GV_ARRAY='["1.21.4"]' ;;
+           1.21.5) GV_ARRAY='["1.21.5"]' ;;
+           1.21.6) GV_ARRAY='["1.21.6","1.21.7","1.21.8","1.21.9"]' ;;
+           1.21.10) GV_ARRAY='["1.21.10"]' ;;
+           1.21.11) GV_ARRAY='["1.21.11"]' ;;
+           26.1.2) GV_ARRAY='["26.1.x"]' ;;
+           26.2) GV_ARRAY='["26.2.x"]' ;;
+           26.3) GV_ARRAY='["26.3.x"]' ;;
+           26.4) GV_ARRAY='["26.4.x"]' ;;
+           *) GV_ARRAY='[]' ;;
+          esac
+
+          # CurseForge Upload API accepts numeric version IDs. Textual version
+          # types are not stable across the 26.x Minecraft releases.
+          case "$MC_VER" in
+           1.20.1) CF_MINECRAFT_VERSION=9990 ;;
+           1.20.6) CF_MINECRAFT_VERSION=11198 ;;
+           1.21.1) CF_MINECRAFT_VERSION=11779 ;;
+           1.21.6) CF_MINECRAFT_VERSION=13422 ;;
+           1.21.11) CF_MINECRAFT_VERSION=14406 ;;
+           26.1.2) CF_MINECRAFT_VERSION=16082 ;;
+           26.2) CF_MINECRAFT_VERSION=16498 ;;
+           *)
+            # Look up newer versions by name among the Minecraft version types
+            CF_API=https://minecraft.curseforge.com/api/game
+            # The version list is too large to pass to jq as an argument, so go through files
+            curl -fsS -H "X-Api-Token: $CURSEFORGE_API_TOKEN" -o "$RUNNER_TEMP/cf-types.json" "$CF_API/version-types"
+            curl -fsS -H "X-Api-Token: $CURSEFORGE_API_TOKEN" -o "$RUNNER_TEMP/cf-versions.json" "$CF_API/versions"
+            CF_MINECRAFT_VERSION=$(jq -n -r --arg v "$MC_VER" --slurpfile types "$RUNNER_TEMP/cf-types.json" --slurpfile versions "$RUNNER_TEMP/cf-versions.json" '
+              [$types[0][] | select(.slug | startswith("minecraft-")) | .id] as $ids
+              | [$versions[0][] | select(.name == $v and (.gameVersionTypeID as $t | $ids | index($t)))] | .[0].id // empty')
+            if [ -z "$CF_MINECRAFT_VERSION" ]; then
+             echo "Unsupported CurseForge Minecraft version: $MC_VER" >&2; exit 1
+            fi
+            echo "Resolved CurseForge Minecraft $MC_VER to version ID $CF_MINECRAFT_VERSION"
+            ;;
+          esac
+          
+          # 判断 Loader 类型并写入专属的 GITHUB_OUTPUT
+          # *_name 仍是版本号（保持既有命名连续性），*_display 是 Modrinth 上的展示标题
+          if echo "$FNAME" | grep -iq "fabric"; then
+           echo "fabric_file=$FILE" >> $GITHUB_OUTPUT
+           echo "fabric_mc=$MC_VER" >> $GITHUB_OUTPUT
+           echo "fabric_gv=$GV_ARRAY" >> $GITHUB_OUTPUT
+           echo "fabric_cf_mc=$CF_MINECRAFT_VERSION" >> $GITHUB_OUTPUT
+           echo "fabric_name=fabric-${SHORTER_VERSION}-mc${MC_VER}" >> $GITHUB_OUTPUT
+           echo "fabric_display=Concerto ${SHORTER_VERSION} for Fabric ${MC_VER}" >> $GITHUB_OUTPUT
+           FABRIC_FILES_JSON=$(jq -cn --argjson arr "$FABRIC_FILES_JSON" --arg f "$FILE" --arg mc "$MC_VER" --argjson gv "$GV_ARRAY" --arg cf "$CF_MINECRAFT_VERSION" --arg ver "${SHORTER_VERSION}" '$arr + [{file:$f, mc:$mc, gv:$gv, cf:$cf, name:("fabric-" + $ver + "-mc" + $mc), display:("Concerto " + $ver + " for Fabric " + $mc)}]')
+          elif echo "$FNAME" | grep -iq "neoforge"; then
+           echo "neoforge_file=$FILE" >> $GITHUB_OUTPUT
+           echo "neoforge_mc=$MC_VER" >> $GITHUB_OUTPUT
+           echo "neoforge_gv=$GV_ARRAY" >> $GITHUB_OUTPUT
+           echo "neoforge_cf_mc=$CF_MINECRAFT_VERSION" >> $GITHUB_OUTPUT
+           echo "neoforge_name=neoforge-${SHORTER_VERSION}-mc${MC_VER}" >> $GITHUB_OUTPUT
+           echo "neoforge_display=Concerto ${SHORTER_VERSION} for NeoForge ${MC_VER}" >> $GITHUB_OUTPUT
+          # 必须放在 neoforge 之后：文件名 "neoforge" 也包含 "forge"
+          elif echo "$FNAME" | grep -iq "forge"; then
+           echo "forge_file=$FILE" >> $GITHUB_OUTPUT
+           echo "forge_mc=$MC_VER" >> $GITHUB_OUTPUT
+           echo "forge_gv=$GV_ARRAY" >> $GITHUB_OUTPUT
+           echo "forge_cf_mc=$CF_MINECRAFT_VERSION" >> $GITHUB_OUTPUT
+           echo "forge_name=forge-${SHORTER_VERSION}-mc${MC_VER}" >> $GITHUB_OUTPUT
+           echo "forge_display=Concerto ${SHORTER_VERSION} for Forge ${MC_VER}" >> $GITHUB_OUTPUT
+          elif echo "$FNAME" | grep -iq "paper"; then
+           echo "paper_file=$FILE" >> $GITHUB_OUTPUT
+           echo "paper_mc=$MC_VER" >> $GITHUB_OUTPUT
+           echo "paper_gv=$GV_ARRAY" >> $GITHUB_OUTPUT
+           # The Bukkit endpoint has its own version IDs; without one CurseForge
+           # tags the file with the newest Bukkit version.
+           BUKKIT_API=https://dev.bukkit.org/api/game
+           curl -fsS -H "X-Api-Token: $CURSEFORGE_API_TOKEN" -o "$RUNNER_TEMP/bukkit-types.json" "$BUKKIT_API/version-types"
+           curl -fsS -H "X-Api-Token: $CURSEFORGE_API_TOKEN" -o "$RUNNER_TEMP/bukkit-versions.json" "$BUKKIT_API/versions"
+           CF_BUKKIT_VERSION=$(jq -n -r --arg v "$MC_VER" --slurpfile types "$RUNNER_TEMP/bukkit-types.json" --slurpfile versions "$RUNNER_TEMP/bukkit-versions.json" '
+             [$types[0][] | select(.slug == "bukkit") | .id] as $ids
+             | [$versions[0][] | select(.name == $v and (.gameVersionTypeID as $t | $ids | index($t)))] | .[0].id // empty')
+           if [ -z "$CF_BUKKIT_VERSION" ]; then
+            echo "Unsupported CurseForge Bukkit version: $MC_VER" >&2; exit 1
+           fi
+           echo "Resolved CurseForge Bukkit $MC_VER to version ID $CF_BUKKIT_VERSION"
+           echo "paper_cf_mc=$CF_BUKKIT_VERSION" >> $GITHUB_OUTPUT
+           echo "paper_name=paper-${SHORTER_VERSION}-mc${MC_VER}" >> $GITHUB_OUTPUT
+           echo "paper_display=Concerto ${SHORTER_VERSION} for Paper ${MC_VER}" >> $GITHUB_OUTPUT
+          fi
+          done
+          echo "fabric_files=$FABRIC_FILES_JSON" >> $GITHUB_OUTPUT
+
+      # --- 分开上传: Fabric ---
+      - name: Upload build to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          FABRIC_FILES_JSON: ${{ steps.build-run.outputs.fabric_files }}
+          NEOFORGE_FILE: ${{ steps.build-run.outputs.neoforge_file }}
+          FORGE_FILE: ${{ steps.build-run.outputs.forge_file }}
+          PAPER_FILE: ${{ steps.build-run.outputs.paper_file }}
+          VELOCITY_FILE: ${{ steps.build-run.outputs.velocity_file }}
+        run: |
+          set -euo pipefail
+          files=()
+          while IFS= read -r file; do
+            if [ -n "$file" ]; then
+              files+=("$file")
+            fi
+          done < <(jq -r '.[]?.file // empty' <<< "$FABRIC_FILES_JSON")
+          for file in "$NEOFORGE_FILE" "$FORGE_FILE" "$PAPER_FILE" "$VELOCITY_FILE"; do
+            if [ -n "$file" ]; then
+              files+=("$file")
+            fi
+          done
+
+          if [ ${#files[@]} -gt 0 ]; then
+            gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+          fi
+
+      - name: Check Fabric on Modrinth
+        id: modrinth-fabric-263
+        if: steps.build-run.outputs.fabric_files != '[]'
+        env:
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+          FABRIC_FILES_JSON: ${{ steps.build-run.outputs.fabric_files }}
+        run: |
+          FABRIC_263=$(jq -c '.[0]' <<< "$FABRIC_FILES_JSON")
+          bash .ci/.github/scripts/modrinth-idempotency.sh "$(jq -r '.file' <<< "$FABRIC_263")" A0VZd1kW "$(jq -r '.name' <<< "$FABRIC_263")"
+
+      - name: Publish Fabric 26.3 to Modrinth
+        if: steps.modrinth-fabric-263.outputs.should_upload == 'true'
+        uses: cloudnode-pro/modrinth-publish@v2
+        with:
+          token: ${{ secrets.MODRINTH_TOKEN }}
+          project: A0VZd1kW
+          name: ${{ fromJson(steps.build-run.outputs.fabric_files)[0].display }}
+          version: ${{ fromJson(steps.build-run.outputs.fabric_files)[0].name }}
+          version-type: ${{ github.event.release.prerelease && 'beta' || 'release' }}
+          changelog: ${{ github.event.release.body }}
+          loaders: '["fabric"]'
+          game-versions: ${{ fromJson(steps.build-run.outputs.fabric_files)[0].gv }}
+          files: ${{ fromJson(steps.build-run.outputs.fabric_files)[0].file }}
+
+      - name: Check Fabric 26.4 on Modrinth
+        id: modrinth-fabric-264
+        if: fromJson(steps.build-run.outputs.fabric_files)[1] != null
+        env:
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+          FABRIC_FILES_JSON: ${{ steps.build-run.outputs.fabric_files }}
+        run: |
+          FABRIC_264=$(jq -c '.[1]' <<< "$FABRIC_FILES_JSON")
+          bash .ci/.github/scripts/modrinth-idempotency.sh "$(jq -r '.file' <<< "$FABRIC_264")" A0VZd1kW "$(jq -r '.name' <<< "$FABRIC_264")"
+
+      - name: Publish Fabric 26.4 to Modrinth
+        if: steps.modrinth-fabric-264.outputs.should_upload == 'true'
+        uses: cloudnode-pro/modrinth-publish@v2
+        with:
+          token: ${{ secrets.MODRINTH_TOKEN }}
+          project: A0VZd1kW
+          name: ${{ fromJson(steps.build-run.outputs.fabric_files)[1].display }}
+          version: ${{ fromJson(steps.build-run.outputs.fabric_files)[1].name }}
+          version-type: ${{ github.event.release.prerelease && 'beta' || 'release' }}
+          changelog: ${{ github.event.release.body }}
+          loaders: '["fabric"]'
+          game-versions: ${{ fromJson(steps.build-run.outputs.fabric_files)[1].gv }}
+          files: ${{ fromJson(steps.build-run.outputs.fabric_files)[1].file }}
+
+      # --- 分开上传: NeoForge ---
+      - name: Check NeoForge on Modrinth
+        id: modrinth-neoforge
+        if: steps.build-run.outputs.neoforge_file != ''
+        env:
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+        run: bash .ci/.github/scripts/modrinth-idempotency.sh "${{ steps.build-run.outputs.neoforge_file }}" A0VZd1kW "${{ steps.build-run.outputs.neoforge_name }}"
+
+      - name: Publish NeoForge to Modrinth
+        if: steps.modrinth-neoforge.outputs.should_upload == 'true'
+        uses: cloudnode-pro/modrinth-publish@v2
+        with:
+          token: ${{ secrets.MODRINTH_TOKEN }}
+          project: A0VZd1kW
+          name: ${{ steps.build-run.outputs.neoforge_display }}
+          version: ${{ steps.build-run.outputs.neoforge_name }}
+          version-type: ${{ github.event.release.prerelease && 'beta' || 'release' }}
+          changelog: ${{ github.event.release.body }}
+          loaders: '["neoforge"]'
+          game-versions: ${{ steps.build-run.outputs.neoforge_gv }}
+          files: ${{ steps.build-run.outputs.neoforge_file }}
+
+      # --- 分开上传: Forge ---
+      - name: Check Forge on Modrinth
+        id: modrinth-forge
+        if: steps.build-run.outputs.forge_file != ''
+        env:
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+        run: bash .ci/.github/scripts/modrinth-idempotency.sh "${{ steps.build-run.outputs.forge_file }}" A0VZd1kW "${{ steps.build-run.outputs.forge_name }}"
+
+      - name: Publish Forge to Modrinth
+        if: steps.modrinth-forge.outputs.should_upload == 'true'
+        uses: cloudnode-pro/modrinth-publish@v2
+        with:
+          token: ${{ secrets.MODRINTH_TOKEN }}
+          project: A0VZd1kW
+          name: ${{ steps.build-run.outputs.forge_display }}
+          version: ${{ steps.build-run.outputs.forge_name }}
+          version-type: ${{ github.event.release.prerelease && 'beta' || 'release' }}
+          changelog: ${{ github.event.release.body }}
+          loaders: '["forge"]'
+          game-versions: ${{ steps.build-run.outputs.forge_gv }}
+          files: ${{ steps.build-run.outputs.forge_file }}
+
+      # --- 分开上传: Paper ---
+      - name: Check Paper on Modrinth
+        id: modrinth-paper
+        if: steps.build-run.outputs.paper_file != ''
+        env:
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+        run: bash .ci/.github/scripts/modrinth-idempotency.sh "${{ steps.build-run.outputs.paper_file }}" A0VZd1kW "${{ steps.build-run.outputs.paper_name }}"
+
+      - name: Publish Paper to Modrinth
+        if: steps.modrinth-paper.outputs.should_upload == 'true'
+        uses: cloudnode-pro/modrinth-publish@v2
+        with:
+          token: ${{ secrets.MODRINTH_TOKEN }}
+          project: A0VZd1kW
+          name: ${{ steps.build-run.outputs.paper_display }}
+          version: ${{ steps.build-run.outputs.paper_name }}
+          version-type: ${{ github.event.release.prerelease && 'beta' || 'release' }}
+          changelog: ${{ github.event.release.body }}
+          loaders: '["paper"]'
+          game-versions: ${{ steps.build-run.outputs.paper_gv }}
+          files: ${{ steps.build-run.outputs.paper_file }}
+
+      # --- 分开上传: Velocity ---
+      - name: Check Velocity on Modrinth
+        id: modrinth-velocity
+        if: steps.build-run.outputs.velocity_file != ''
+        env:
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+        run: bash .ci/.github/scripts/modrinth-idempotency.sh "${{ steps.build-run.outputs.velocity_file }}" A0VZd1kW "${{ steps.build-run.outputs.velocity_name }}"
+
+      - name: Publish Velocity to Modrinth
+        if: steps.modrinth-velocity.outputs.should_upload == 'true'
+        uses: cloudnode-pro/modrinth-publish@v2
+        with:
+          token: ${{ secrets.MODRINTH_TOKEN }}
+          project: A0VZd1kW
+          name: ${{ steps.build-run.outputs.velocity_display }}
+          version: ${{ steps.build-run.outputs.velocity_name }}
+          version-type: ${{ github.event.release.prerelease && 'beta' || 'release' }}
+          changelog: ${{ github.event.release.body }}
+          loaders: '["velocity"]'
+          game-versions: ${{ steps.build-run.outputs.velocity_gv }}
+          files: ${{ steps.build-run.outputs.velocity_file }}
+
+      - name: Check Fabric 26.3 on CurseForge
+        id: curseforge-fabric-263
+        if: steps.build-run.outputs.fabric_files != '[]'
+        env:
+          FABRIC_FILES_JSON: ${{ steps.build-run.outputs.fabric_files }}
+        run: |
+          FABRIC_263=$(jq -c '.[0]' <<< "$FABRIC_FILES_JSON")
+          bash .ci/.github/scripts/curseforge-idempotency.sh "$(jq -r '.file' <<< "$FABRIC_263")" 1086212
+
+      - name: Publish Fabric 26.3 to CurseForge
+        if: steps.curseforge-fabric-263.outputs.should_upload == 'true'
+        uses: itsmeow/curseforge-upload@v3
+        with:
+          token: ${{ secrets.CURSEFORGE_API_TOKEN }}
+          project_id: 1086212
+          game_endpoint: minecraft
+          file_path: ${{ fromJson(steps.build-run.outputs.fabric_files)[0].file }}
+          display_name: ${{ fromJson(steps.build-run.outputs.fabric_files)[0].display }}
+          changelog: ${{ github.event.release.body }}
+          changelog_type: markdown
+          release_type: ${{ github.event.release.prerelease && 'beta' || 'release' }}
+          game_versions: ${{ fromJson(steps.build-run.outputs.fabric_files)[0].cf }},Fabric,9638
+
+      - name: Check Fabric 26.4 on CurseForge
+        id: curseforge-fabric-264
+        if: fromJson(steps.build-run.outputs.fabric_files)[1] != null
+        env:
+          FABRIC_FILES_JSON: ${{ steps.build-run.outputs.fabric_files }}
+        run: |
+          FABRIC_264=$(jq -c '.[1]' <<< "$FABRIC_FILES_JSON")
+          bash .ci/.github/scripts/curseforge-idempotency.sh "$(jq -r '.file' <<< "$FABRIC_264")" 1086212
+
+      - name: Publish Fabric 26.4 to CurseForge
+        if: steps.curseforge-fabric-264.outputs.should_upload == 'true'
+        uses: itsmeow/curseforge-upload@v3
+        with:
+          token: ${{ secrets.CURSEFORGE_API_TOKEN }}
+          project_id: 1086212
+          game_endpoint: minecraft
+          file_path: ${{ fromJson(steps.build-run.outputs.fabric_files)[1].file }}
+          display_name: ${{ fromJson(steps.build-run.outputs.fabric_files)[1].display }}
+          changelog: ${{ github.event.release.body }}
+          changelog_type: markdown
+          release_type: ${{ github.event.release.prerelease && 'beta' || 'release' }}
+          game_versions: ${{ fromJson(steps.build-run.outputs.fabric_files)[1].cf }},Fabric,9638
+
+      - name: Check NeoForge on CurseForge
+        id: curseforge-neoforge
+        if: steps.build-run.outputs.neoforge_file != ''
+        run: bash .ci/.github/scripts/curseforge-idempotency.sh "${{ steps.build-run.outputs.neoforge_file }}" 1086212
+
+      - name: Publish NeoForge to CurseForge
+        if: steps.curseforge-neoforge.outputs.should_upload == 'true'
+        uses: itsmeow/curseforge-upload@v3
+        with:
+          token: ${{ secrets.CURSEFORGE_API_TOKEN }}
+          project_id: 1086212
+          game_endpoint: minecraft
+          file_path: ${{ steps.build-run.outputs.neoforge_file }}
+          display_name: ${{ steps.build-run.outputs.neoforge_display }}
+          changelog: ${{ github.event.release.body }}
+          changelog_type: markdown
+          release_type: ${{ github.event.release.prerelease && 'beta' || 'release' }}
+          game_versions: ${{ steps.build-run.outputs.neoforge_cf_mc }},NeoForge,9638
+
+      - name: Check Forge on CurseForge
+        id: curseforge-forge
+        if: steps.build-run.outputs.forge_file != ''
+        run: bash .ci/.github/scripts/curseforge-idempotency.sh "${{ steps.build-run.outputs.forge_file }}" 1086212
+
+      - name: Publish Forge to CurseForge
+        if: steps.curseforge-forge.outputs.should_upload == 'true'
+        uses: itsmeow/curseforge-upload@v3
+        with:
+          token: ${{ secrets.CURSEFORGE_API_TOKEN }}
+          project_id: 1086212
+          game_endpoint: minecraft
+          file_path: ${{ steps.build-run.outputs.forge_file }}
+          display_name: ${{ steps.build-run.outputs.forge_display }}
+          changelog: ${{ github.event.release.body }}
+          changelog_type: markdown
+          release_type: ${{ github.event.release.prerelease && 'beta' || 'release' }}
+          game_versions: ${{ steps.build-run.outputs.forge_cf_mc }},Forge,9638
+
+      # Paper uses CurseForge's Bukkit endpoint and its dedicated plugin project.
+      - name: Check Paper on CurseForge
+        id: curseforge-paper
+        if: steps.build-run.outputs.paper_file != ''
+        run: bash .ci/.github/scripts/curseforge-idempotency.sh "${{ steps.build-run.outputs.paper_file }}" 1627378
+
+      - name: Publish Paper to CurseForge
+        if: steps.curseforge-paper.outputs.should_upload == 'true'
+        uses: itsmeow/curseforge-upload@v3
+        with:
+          token: ${{ secrets.CURSEFORGE_API_TOKEN }}
+          project_id: 1627378
+          game_endpoint: bukkit
+          file_path: ${{ steps.build-run.outputs.paper_file }}
+          display_name: ${{ steps.build-run.outputs.paper_display }}
+          changelog: ${{ github.event.release.body }}
+          changelog_type: markdown
+          release_type: ${{ github.event.release.prerelease && 'beta' || 'release' }}
+          game_versions: ${{ steps.build-run.outputs.paper_cf_mc }}
+
+      # --- 总结报告 ---
+      - name: Summary
+        env:
+          FABRIC_FILES_JSON: ${{ steps.build-run.outputs.fabric_files }}
+        run: |
+          echo "### Build & Publish Summary" >> $GITHUB_STEP_SUMMARY
+          echo "- **Base Version**: ${{ steps.build-run.outputs.shorter_version }}" >> $GITHUB_STEP_SUMMARY
+          
+          if [ "$FABRIC_FILES_JSON" != '[]' ]; then
+            echo "- **Fabric**:" >> $GITHUB_STEP_SUMMARY
+            while IFS=$'\t' read -r display name; do
+              echo "  - $display ($name; published or already present)" >> $GITHUB_STEP_SUMMARY
+            done < <(jq -r '.[] | [.display, .name] | @tsv' <<< "$FABRIC_FILES_JSON")
+          fi
+          if [ -n "${{ steps.build-run.outputs.neoforge_file }}" ]; then
+            echo "- **NeoForge**: Processed ${{ steps.build-run.outputs.neoforge_display }} (${{ steps.build-run.outputs.neoforge_name }}; published or already present)" >> $GITHUB_STEP_SUMMARY
+          fi
+          if [ -n "${{ steps.build-run.outputs.forge_file }}" ]; then
+            echo "- **Forge**: Processed ${{ steps.build-run.outputs.forge_display }} (${{ steps.build-run.outputs.forge_name }}; published or already present)" >> $GITHUB_STEP_SUMMARY
+          fi
+          if [ -n "${{ steps.build-run.outputs.paper_file }}" ]; then
+            echo "- **Paper**: Processed ${{ steps.build-run.outputs.paper_display }} (${{ steps.build-run.outputs.paper_name }}; published or already present)" >> $GITHUB_STEP_SUMMARY
+          fi
+          if [ -n "${{ steps.build-run.outputs.velocity_file }}" ]; then
+            echo "- **Velocity**: Processed ${{ steps.build-run.outputs.velocity_display }} (${{ steps.build-run.outputs.velocity_name }}; published or already present)" >> $GITHUB_STEP_SUMMARY
+          fi

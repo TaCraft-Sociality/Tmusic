@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "id": "tmusic",
+  "version": "${version}",
+  "name": "Tmusic",
+  "description": "Tmusic",
+  "authors": [
+    "tcs"
+  ],
+  "contact": {
+    "homepage": "https://github.com/TaCraft-Sociality/Tmusic",
+    "sources": "https://github.com/TaCraft-Sociality/Tmusic"
+  },
+  "license": "GPL-v3 & more",
+  "icon": "assets/tmusic/icon.png",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "com.tcs.tmusic.fabric.FabricServer"
+    ],
+    "client": [
+      "com.tcs.tmusic.fabric.FabricClient"
+    ]
+  },
+  "mixins": [
+    "tmusic.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=${loaderVersion}",
+    "fabric-api": "*",
+    "minecraft": "~${mcVersion}",
+    "java": ">=25"
+  },
+  "suggests": {
+    "another-mod": "*"
+  }
+}

@@ -1,0 +1,8 @@
+package com.tcs.tmusic.core.api;
+
+public class UnsafeMusicException extends UnsupportedOperationException {
+
+    public UnsafeMusicException(String message) {
+        super(message);
+    }
+}

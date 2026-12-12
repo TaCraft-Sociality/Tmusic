@@ -1,0 +1,54 @@
+plugins {
+    id "net.fabricmc.fabric-loom"
+}
+
+repositories {
+    maven { url "https://maven.fabricmc.net/" }
+    mavenCentral()
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:${rootProject.property('common-26.4.minecraftVersion')}"
+}
+configurations {
+    common
+    shadowCommon
+    compileClasspath.extendsFrom common
+    runtimeClasspath.extendsFrom common
+    developmentFabric.extendsFrom common
+}
+
+dependencies {
+    implementation "net.fabricmc:fabric-loader:${rootProject.property('fabric-26.4.loaderVersion')}"
+    implementation project(path: ":core", configuration: "shadow")
+}
+
+sourceSets {
+    main {
+        java {
+            srcDirs = [
+                    file("../common/src/main/java"),
+                    file("../versions/common/26.4/src/main/java")
+            ]
+        }
+        resources {
+            srcDirs = [file("../common/src/main/resources")]
+        }
+    }
+}
+
+shadowJar {
+    configurations = []
+}
+
+publishing {
+    publications {
+        mavenCommon(MavenPublication) {
+            artifactId = rootProject.archives_base_name + "-" + project.name
+            from components.java
+        }
+    }
+}
+
+
+

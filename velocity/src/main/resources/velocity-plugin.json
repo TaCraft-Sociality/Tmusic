@@ -1,0 +1,12 @@
+{
+  "id": "tmusic",
+  "name": "Tmusic",
+  "version": "${version}",
+  "description": "Tmusic",
+  "url": "https://github.com/TaCraft-Sociality/Tmusic",
+  "authors": [
+    "tcs"
+  ],
+  "dependencies": [],
+  "main": "com.tcs.tmusic.velocity.ConcertoVelocityPlugin"
+}
