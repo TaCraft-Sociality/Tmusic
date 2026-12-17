@@ -294,6 +294,13 @@ public class MusicPlayer implements EngineListener {
         if (MusicPlayerHandler.INSTANCE.isEmpty()) return;
         if (MusicRoom.clientGetState() != MusicRoom.ClientState.LOCAL
                 && (MusicRoom.CLIENT_ROOM == null || MusicRoom.CLIENT_ROOM.permission < 2)) {
+            // Only the server-wide agent is server-managed: the client has no
+            // authority over its shared index, so ask the server to advance past
+            // the unplayable track instead of stalling until the duration timer.
+            // A normal room's listener simply stays put (its host still controls).
+            if (MusicRoom.clientGetState() == MusicRoom.ClientState.MUSIC_AGENT) {
+                Concerto.getCoreBridge().reportPlaybackFailure();
+            }
             return;
         }
         if (this.consecutiveFailures.incrementAndGet() >= MAX_CONSECUTIVE_FAILURES) {

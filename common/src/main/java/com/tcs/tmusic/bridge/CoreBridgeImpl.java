@@ -8,6 +8,7 @@ import com.tcs.tmusic.core.bridge.CoreBridge;
 import com.tcs.tmusic.core.network.SyncRecord;
 import com.tcs.tmusic.core.player.MusicPlayerState;
 import com.tcs.tmusic.core.room.MusicRoom;
+import com.tcs.tmusic.network.room.ServerMusicAgentManager;
 
 public class CoreBridgeImpl implements CoreBridge {
 
@@ -45,6 +46,11 @@ public class CoreBridgeImpl implements CoreBridge {
     @Override
     public SyncRecord<MusicPlayerState> getCurrentPlayerState() {
         return MusicRoom.CLIENT_ROOM != null ? MusicRoom.CLIENT_ROOM.clientState : null;
+    }
+
+    @Override
+    public void reportPlaybackFailure() {
+        if (clientAccessEnabled) ServerMusicAgentManager.clientReportPlaybackFailure();
     }
 
     private static class ClientAccess {

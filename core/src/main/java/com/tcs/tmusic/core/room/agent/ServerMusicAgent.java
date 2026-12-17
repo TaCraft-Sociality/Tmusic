@@ -75,6 +75,8 @@ public class ServerMusicAgent {
     private ScheduledFuture<?> voteFuture;
 
     private ScheduledFuture<?> playNextFuture;
+    /** Last track UUID skipped on a client playback-failure report; dedups reports from many listeners. */
+    private volatile UUID lastFailureSkippedUuid = null;
     private Music currentMusic = null;
     /** Effective playback length in seconds for the current track (trial-aware). */
     private volatile int currentDurationSeconds = 0;
@@ -127,6 +129,9 @@ public class ServerMusicAgent {
         UUID currentIndex = this.room.serverState.get().currentIndex;
         if (Objects.equals(currentIndex, this.trackedIndex)) return;
         this.trackedIndex = currentIndex;
+        // A new current track means any previous client-failure skip is done;
+        // allow a later repeat of that track to report a failure again.
+        this.lastFailureSkippedUuid = null;
         this.resolveAndPlayCurrentMusic();
     }
 
@@ -661,6 +666,7 @@ public class ServerMusicAgent {
         REMOVE_SHARED,     // moderator removes one track from shared group by index
         BAN_PLAYER,        // moderator bans a player from requesting/voting
         UNBAN_PLAYER,      // moderator unbans a player
+        REPORT_FAILURE,    // client reports its current track failed to play; server advances
     }
 
     public static void handleServerCommand(String commandString, String payload, String sender) {
@@ -768,6 +774,20 @@ public class ServerMusicAgent {
                     bridge.sendMessage(sender, ok
                             ? "tmusic.ban.done" : "tmusic.ban.invalid");
                 }
+                case REPORT_FAILURE -> {
+                    // Only advance if the report refers to the track the server is
+                    // currently playing, and only once per track. Multiple clients
+                    // (or a late/stale report) must not skip several songs.
+                    UUID reported;
+                    try { reported = UUID.fromString(payload.trim()); }
+                    catch (Exception ex) { break; }
+                    UUID serverCurrent = INSTANCE.room.serverState.get().currentIndex;
+                    if (!Objects.equals(reported, serverCurrent)) break;
+                    if (Objects.equals(reported, INSTANCE.lastFailureSkippedUuid)) break;
+                    INSTANCE.lastFailureSkippedUuid = reported;
+                    Concerto.getLogger().info("Client playback failure for {}, advancing to next track", reported);
+                    INSTANCE.playNextMusic();
+                }
             }
         } catch (Exception e) {
             Concerto.getLogger().warn("Server Music Agent Error", e);
@@ -813,5 +833,9 @@ public class ServerMusicAgent {
 
     public static void clientBan(ClientNetworkBridge bridge, String player, boolean ban) {
         bridge.clientSendAgentCommand(ban ? Command.BAN_PLAYER : Command.UNBAN_PLAYER, player);
+    }
+
+    public static void clientReportPlaybackFailure(ClientNetworkBridge bridge, String currentUuid) {
+        bridge.clientSendAgentCommand(Command.REPORT_FAILURE, currentUuid);
     }
 }

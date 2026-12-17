@@ -92,6 +92,19 @@ public class ServerMusicAgentManager {
         ServerMusicAgent.clientBan(CLIENT_BRIDGE, player, ban);
     }
 
+    /**
+     * The local player failed to play the current track in a server-managed
+     * room. Report the exact track UUID so the server only skips if its own
+     * index still points at that track (guards against stale/duplicate reports).
+     */
+    public static void clientReportPlaybackFailure() {
+        if (com.tcs.tmusic.core.room.MusicRoom.CLIENT_ROOM == null) return;
+        com.tcs.tmusic.core.network.SyncRecord<com.tcs.tmusic.core.player.MusicPlayerState> state =
+                com.tcs.tmusic.core.room.MusicRoom.CLIENT_ROOM.clientState;
+        if (state == null || state.get() == null || state.get().currentIndex == null) return;
+        ServerMusicAgent.clientReportPlaybackFailure(CLIENT_BRIDGE, state.get().currentIndex.toString());
+    }
+
     public static void init(MinecraftServer server) {
         ServerMusicAgent.init(new ServerMusicAgent.ServerNetworkBridge() {
             @Override
